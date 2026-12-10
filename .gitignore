@@ -32,3 +32,7 @@ Thumbs.db
 # Dados sensíveis/locais (mantenha os CSVs versionados apenas se desejar
 # compartilhar os dados de exemplo; remova o comentário abaixo para ignorá-los)
 # data/*.csv
+
+# Banco SQLite local (gerado automaticamente)
+data/*.db
+data/*.db-journal

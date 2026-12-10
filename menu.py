@@ -7,12 +7,14 @@ camadas de service, mantendo a separação de responsabilidades.
 """
 
 from models.funcionario import Funcionario
-from services.autenticacao_service import AutenticacaoService
+from services.autenticacao_service import AutenticacaoService, LoginBloqueadoError
 from services.autor_service import AutorService
 from services.categoria_service import CategoriaService
 from services.emprestimo_service import EmprestimoService
 from services.livro_service import LivroService
 from services.usuario_service import UsuarioService
+from utils.constantes import MAX_TENTATIVAS_LOGIN, NIVEIS_ACESSO
+from utils.entrada import ler_senha
 
 
 class Menu:
@@ -25,26 +27,58 @@ class Menu:
         self.emprestimo_service = EmprestimoService(usuario_service=self.usuario_service)
 
         self.funcionario_logado: Funcionario | None = None
-        self._garantir_funcionario_padrao()
 
     # ------------------------------------------------------------------
-    # Bootstrap / login
+    # Primeiro acesso / login
     # ------------------------------------------------------------------
-    def _garantir_funcionario_padrao(self) -> None:
-        """Cria um administrador padrão na primeira execução (admin/admin123)."""
-        if not self.autenticacao_service.funcionario_repository.listar_todos():
-            self.autenticacao_service.cadastrar_funcionario(
-                nome="Administrador",
-                login="admin",
-                senha="admin123",
-                nivel_acesso="administrador",
-            )
+    def _eh_administrador(self) -> bool:
+        """RF33/RNF03 - consulta o nível atual do funcionário logado no banco."""
+        return self.autenticacao_service.verificar_autorizacao(self.funcionario_logado)
 
-    def _tela_login(self) -> bool:
+    @staticmethod
+    def _pedir_senha_confirmada(rotulo: str = "Senha") -> str | None:
+        """Pede a senha duas vezes (sem exibir). Retorna None se as duas não conferirem."""
+        senha = ler_senha(f"{rotulo}: ")
+        if ler_senha("Confirme a senha: ") != senha:
+            print(">> As senhas não conferem.")
+            return None
+        return senha
+
+    def _primeiro_acesso(self) -> bool:
+        """Sistema sem funcionários: o próprio usuário cria o administrador (fica salvo no banco)."""
+        print("\n=== PRIMEIRO ACESSO ===")
+        print("Ainda não há nenhum funcionário cadastrado.")
+        print("Crie o administrador do sistema (deixe o nome em branco para sair).")
+        while True:
+            nome = input("Seu nome: ").strip()
+            if not nome:
+                return False
+            login = input("Login desejado: ").strip()
+            senha = self._pedir_senha_confirmada()
+            if senha is None:
+                continue
+            try:
+                self.funcionario_logado = self.autenticacao_service.cadastrar_primeiro_administrador(
+                    nome, login, senha
+                )
+            except ValueError as erro:
+                print(f">> Erro: {erro}")
+                continue
+            print(f">> Administrador criado! Bem-vindo(a), {self.funcionario_logado.nome}.")
+            return True
+
+    def _tela_login(self) -> bool | None:
+        """True = autenticou · False = errou · None = quer sair (login em branco)."""
         print("\n=== LOGIN ===")
-        login = input("Login: ").strip()
-        senha = input("Senha: ").strip()
-        funcionario = self.autenticacao_service.autenticar(login, senha)
+        login = input("Login (em branco para sair): ").strip()
+        if not login:
+            return None
+        senha = ler_senha("Senha: ")
+        try:
+            funcionario = self.autenticacao_service.autenticar(login, senha)
+        except LoginBloqueadoError as erro:
+            print(f">> {erro}")
+            return False
         if funcionario is None:
             print(">> Login ou senha inválidos.")
             return False
@@ -52,22 +86,36 @@ class Menu:
         print(f">> Bem-vindo(a), {funcionario.nome} ({funcionario.nivel_acesso})!")
         return True
 
+    def _autenticar_sessao(self) -> bool:
+        """Primeiro acesso ou login. Retorna False se o usuário desistiu ou excedeu as tentativas."""
+        if not self.autenticacao_service.existe_funcionario():
+            return self._primeiro_acesso()
+        for _ in range(MAX_TENTATIVAS_LOGIN):
+            resultado = self._tela_login()
+            if resultado is None:
+                return False
+            if resultado:
+                return True
+        print(">> Número de tentativas excedido. Encerrando o sistema.")
+        return False
+
     # ------------------------------------------------------------------
     # Loop principal
     # ------------------------------------------------------------------
     def executar(self) -> None:
         print("=== SISTEMA PARA BIBLIOTECAS ===")
-        print("(usuário padrão: admin / senha: admin123)")
-
-        tentativas = 0
-        while self.funcionario_logado is None:
-            if self._tela_login():
+        while True:
+            if not self._autenticar_sessao():
                 break
-            tentativas += 1
-            if tentativas >= 3:
-                print(">> Número de tentativas excedido. Encerrando o sistema.")
-                return
+            if self._loop_principal() == "sair":
+                print("Até logo!")
+                break
+            # "Trocar de usuário": encerra a sessão e volta para a tela de login.
+            self.funcionario_logado = None
+            print(">> Sessão encerrada.")
 
+    def _loop_principal(self) -> str:
+        """Menu principal. Retorna 'sair' (fechar o sistema) ou 'trocar' (voltar ao login)."""
         while True:
             self._exibir_menu_principal()
             opcao = input("Escolha uma opção: ").strip()
@@ -80,9 +128,14 @@ class Menu:
                 self._menu_emprestimos()
             elif opcao == "4":
                 self._menu_relatorios()
+            elif opcao == "5":
+                self._menu_funcionarios()
+            elif opcao == "6":
+                self._minha_conta()
+            elif opcao == "7":
+                return "trocar"
             elif opcao == "0":
-                print("Até logo!")
-                break
+                return "sair"
             else:
                 print(">> Opção inválida.")
 
@@ -92,7 +145,10 @@ class Menu:
         print("2 - Gestão do Acervo (livros, autores, categorias)")
         print("3 - Empréstimos, Devoluções e Renovações")
         print("4 - Relatórios")
-        print("0 - Sair")
+        print("5 - Gestão de Funcionários (somente administrador)")
+        print("6 - Minha conta (alterar senha)")
+        print("7 - Trocar de usuário")
+        print("0 - Sair do sistema")
 
     # ------------------------------------------------------------------
     # 1. Usuários (RF01-RF05)
@@ -103,7 +159,8 @@ class Menu:
             print("1 - Cadastrar usuário")
             print("2 - Consultar usuários")
             print("3 - Atualizar usuário")
-            print("4 - Excluir usuário")
+            print("4 - Excluir usuário (somente administrador)")
+            print("5 - Quitar pendência de usuário")
             print("0 - Voltar")
             opcao = input("Escolha uma opção: ").strip()
 
@@ -115,6 +172,8 @@ class Menu:
                 self._atualizar_usuario()
             elif opcao == "4":
                 self._excluir_usuario()
+            elif opcao == "5":
+                self._quitar_pendencia()
             elif opcao == "0":
                 break
             else:
@@ -149,10 +208,18 @@ class Menu:
         except ValueError as erro:
             print(f">> Erro: {erro}")
 
+    def _quitar_pendencia(self) -> None:
+        usuario_id = input("ID do usuário: ").strip()
+        try:
+            usuario = self.usuario_service.quitar_pendencia(usuario_id)
+            print(f">> Pendência quitada. {usuario}")
+        except ValueError as erro:
+            print(f">> Erro: {erro}")
+
     def _excluir_usuario(self) -> None:
         usuario_id = input("ID do usuário: ").strip()
         try:
-            autorizado = self.autenticacao_service.verificar_autorizacao(self.funcionario_logado)
+            autorizado = self._eh_administrador()
             if self.usuario_service.excluir_usuario(usuario_id, funcionario_autorizado=autorizado):
                 print(">> Usuário excluído com sucesso.")
             else:
@@ -193,7 +260,7 @@ class Menu:
             print("1 - Cadastrar autor")
             print("2 - Consultar autores")
             print("3 - Atualizar autor")
-            print("4 - Remover autor")
+            print("4 - Remover autor (somente administrador)")
             print("0 - Voltar")
             opcao = input("Escolha uma opção: ").strip()
 
@@ -224,11 +291,11 @@ class Menu:
             elif opcao == "4":
                 autor_id = input("ID do autor: ").strip()
                 try:
-                    if self.autor_service.excluir_autor(autor_id):
+                    if self.autor_service.excluir_autor(autor_id, self._eh_administrador()):
                         print(">> Autor removido com sucesso.")
                     else:
                         print(">> Autor não encontrado.")
-                except ValueError as erro:
+                except (ValueError, PermissionError) as erro:
                     print(f">> Erro: {erro}")
             elif opcao == "0":
                 break
@@ -241,7 +308,7 @@ class Menu:
             print("\n-- CATEGORIAS --")
             print("1 - Cadastrar categoria")
             print("2 - Consultar categorias")
-            print("3 - Remover categoria")
+            print("3 - Remover categoria (somente administrador)")
             print("0 - Voltar")
             opcao = input("Escolha uma opção: ").strip()
 
@@ -262,11 +329,11 @@ class Menu:
             elif opcao == "3":
                 categoria_id = input("ID da categoria: ").strip()
                 try:
-                    if self.categoria_service.excluir_categoria(categoria_id):
+                    if self.categoria_service.excluir_categoria(categoria_id, self._eh_administrador()):
                         print(">> Categoria removida com sucesso.")
                     else:
                         print(">> Categoria não encontrada.")
-                except ValueError as erro:
+                except (ValueError, PermissionError) as erro:
                     print(f">> Erro: {erro}")
             elif opcao == "0":
                 break
@@ -280,8 +347,9 @@ class Menu:
             print("1 - Cadastrar livro")
             print("2 - Consultar livros")
             print("3 - Atualizar livro")
-            print("4 - Remover livro")
+            print("4 - Remover livro (somente administrador)")
             print("5 - Adicionar exemplares")
+            print("6 - Remover exemplar")
             print("0 - Voltar")
             opcao = input("Escolha uma opção: ").strip()
 
@@ -294,11 +362,11 @@ class Menu:
             elif opcao == "4":
                 livro_id = input("ID do livro: ").strip()
                 try:
-                    if self.livro_service.excluir_livro(livro_id):
+                    if self.livro_service.excluir_livro(livro_id, self._eh_administrador()):
                         print(">> Livro removido com sucesso.")
                     else:
                         print(">> Livro não encontrado.")
-                except ValueError as erro:
+                except (ValueError, PermissionError) as erro:
                     print(f">> Erro: {erro}")
             elif opcao == "5":
                 livro_id = input("ID do livro: ").strip()
@@ -308,10 +376,32 @@ class Menu:
                     print(f">> Exemplares adicionados. {livro}")
                 except (ValueError, TypeError) as erro:
                     print(f">> Erro: {erro}")
+            elif opcao == "6":
+                self._remover_exemplar()
             elif opcao == "0":
                 break
             else:
                 print(">> Opção inválida.")
+
+    def _remover_exemplar(self) -> None:
+        """RF13 - controle da quantidade de exemplares (só remove exemplares disponíveis)."""
+        livro_id = input("ID do livro: ").strip()
+        livro = self.livro_service.buscar_livro_por_id(livro_id)
+        if livro is None:
+            print(">> Livro não encontrado.")
+            return
+        if not livro.exemplares:
+            print(">> Este livro não possui exemplares.")
+            return
+        print(f"  {livro}")
+        for exemplar in livro.exemplares:
+            print(f"    {exemplar.id} ({exemplar.status})")
+        exemplar_id = input("ID do exemplar a remover: ").strip()
+        try:
+            livro = self.livro_service.remover_exemplar(livro_id, exemplar_id)
+            print(f">> Exemplar removido. {livro}")
+        except ValueError as erro:
+            print(f">> Erro: {erro}")
 
     def _cadastrar_livro(self) -> None:
         try:
@@ -440,3 +530,86 @@ class Menu:
                 break
             else:
                 print(">> Opção inválida.")
+
+    # ------------------------------------------------------------------
+    # 5. Funcionários (RF32/RF33) - somente administrador
+    # ------------------------------------------------------------------
+    def _menu_funcionarios(self) -> None:
+        if not self._eh_administrador():
+            print(">> Acesso restrito a administradores.")
+            return
+        while True:
+            print("\n--- GESTÃO DE FUNCIONÁRIOS ---")
+            print("1 - Cadastrar funcionário")
+            print("2 - Consultar funcionários")
+            print("3 - Alterar nível de acesso")
+            print("4 - Excluir funcionário")
+            print("5 - Redefinir senha de funcionário")
+            print("0 - Voltar")
+            opcao = input("Escolha uma opção: ").strip()
+
+            try:
+                if opcao == "1":
+                    nome = input("Nome: ").strip()
+                    login = input("Login: ").strip()
+                    senha = ler_senha("Senha (mín. 4 caracteres): ").strip()
+                    nivel = self._pedir_nivel_acesso()
+                    funcionario = self.autenticacao_service.criar_funcionario(
+                        self.funcionario_logado, nome, login, senha, nivel
+                    )
+                    print(f">> Funcionário cadastrado: {funcionario}")
+                elif opcao == "2":
+                    for funcionario in self.autenticacao_service.consultar_funcionarios():
+                        print(f"  {funcionario} - login: {funcionario.login}")
+                elif opcao == "3":
+                    funcionario_id = input("ID do funcionário: ").strip()
+                    nivel = self._pedir_nivel_acesso()
+                    funcionario = self.autenticacao_service.alterar_nivel_acesso(
+                        self.funcionario_logado, funcionario_id, nivel
+                    )
+                    print(f">> Nível alterado: {funcionario}")
+                elif opcao == "4":
+                    funcionario_id = input("ID do funcionário: ").strip()
+                    if self.autenticacao_service.excluir_funcionario(self.funcionario_logado, funcionario_id):
+                        print(">> Funcionário excluído com sucesso.")
+                    else:
+                        print(">> Funcionário não encontrado.")
+                elif opcao == "5":
+                    funcionario_id = input("ID do funcionário: ").strip()
+                    nova = self._pedir_senha_confirmada("Nova senha")
+                    if nova is not None:
+                        funcionario = self.autenticacao_service.redefinir_senha(
+                            self.funcionario_logado, funcionario_id, nova
+                        )
+                        print(f">> Senha redefinida para {funcionario.nome}.")
+                elif opcao == "0":
+                    break
+                else:
+                    print(">> Opção inválida.")
+            except (ValueError, PermissionError) as erro:
+                print(f">> Erro: {erro}")
+
+    @staticmethod
+    def _pedir_nivel_acesso() -> str:
+        padrao = NIVEIS_ACESSO[1]  # bibliotecário
+        nivel = input(f"Nível de acesso {NIVEIS_ACESSO} [{padrao}]: ").strip().lower()
+        return nivel or padrao
+
+    # ------------------------------------------------------------------
+    # 6. Minha conta
+    # ------------------------------------------------------------------
+    def _minha_conta(self) -> None:
+        f = self.funcionario_logado
+        print("\n--- MINHA CONTA ---")
+        print(f"Nome: {f.nome} | Login: {f.login} | Nível: {f.nivel_acesso}")
+        if input("Deseja alterar sua senha? (s/n): ").strip().lower() != "s":
+            return
+        atual = ler_senha("Senha atual: ")
+        nova = self._pedir_senha_confirmada("Nova senha")
+        if nova is None:
+            return
+        try:
+            self.autenticacao_service.alterar_senha(f, atual, nova)
+            print(">> Senha alterada com sucesso.")
+        except ValueError as erro:
+            print(f">> Erro: {erro}")

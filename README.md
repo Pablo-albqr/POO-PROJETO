@@ -11,8 +11,9 @@ python app_terminal/main.py
 ```
 
 Escolha **2 - Criar usuário** no primeiro acesso e depois **1 - Entrar**.
-Esta versão não cria login padrão. As contas e cadastros ficam em
-`app_terminal/dados/`, ignorado pelo Git. Para testar esta versão:
+Esta versão não cria login padrão. As contas e cadastros ficam no banco SQLite
+`app_terminal/dados/biblioteca.db`, ignorado pelo Git. A interface gráfica
+(Tkinter) usa o mesmo banco: `python app_terminal/gui.py`. Para testar esta versão:
 
 ```console
 cd app_terminal
@@ -34,9 +35,10 @@ O projeto segue uma arquitetura em camadas, separando responsabilidades:
 biblioteca/
 ├── main.py            # Ponto de entrada da aplicação
 ├── menu.py             # Camada de apresentação (CLI)
-├── data/                # Persistência em arquivos CSV
+├── data/                # Banco SQLite (biblioteca.db) e CSVs antigos
+├── migrar_csv.py       # Importa os CSVs antigos para o SQLite
 ├── models/              # Entidades de domínio (dataclasses)
-├── repository/           # Acesso a dados (padrão Repository)
+├── repository/           # Acesso a dados (padrão Repository) e esquema SQLite (banco.py)
 ├── services/              # Regras de negócio
 ├── utils/                  # Constantes, validações e geração de IDs
 └── tests/                    # Testes unitários (unittest)
@@ -44,9 +46,13 @@ biblioteca/
 
 - **models/**: representam as entidades do domínio (`Usuario`, `Autor`,
   `Categoria`, `Livro`/`Exemplar`, `Emprestimo`, `Funcionario`), com métodos
-  `to_dict`/`from_dict` para serialização em CSV.
+  `to_dict`/`from_dict` para conversão de/para o banco.
 - **repository/**: cada repositório herda de `BaseRepository`, uma classe
-  genérica que implementa as operações de CRUD sobre arquivos CSV.
+  genérica que implementa o CRUD em SQLite (`sqlite3`, biblioteca padrão).
+  O esquema das tabelas está em `repository/banco.py`: `autores`,
+  `categorias`, `usuarios`, `funcionarios`, `livros`, `exemplares` e
+  `emprestimos`, com chaves primárias, `UNIQUE`, `CHECK` (ex.: RN04) e
+  chaves estrangeiras (livro → autor/categoria; exemplar → livro).
 - **services/**: implementam as regras de negócio (RNs) e orquestram os
   repositórios. É aqui que ficam as validações (ex.: limite de 5 livros por
   usuário, cálculo de multa, bloqueio de renovação por reserva, etc.).
@@ -90,11 +96,25 @@ o Python não está corretamente instalado ou não está no PATH do sistema. Nes
 instale o Python 3.10+ em https://www.python.org/ e marque a opção "Add Python to PATH"
 durante a instalação.
 
-Na primeira execução, um funcionário administrador padrão é criado
-automaticamente:
+O banco `data/biblioteca.db` é criado automaticamente na primeira execução.
+Para aproveitar cadastros feitos na época dos CSVs, rode uma vez
+`python migrar_csv.py` (pode ser repetido sem duplicar dados).
 
-- **login:** `admin`
-- **senha:** `admin123`
+**Primeiro acesso:** o sistema não vem com nenhum usuário pronto. Na primeira
+execução ele pede que você crie o **seu** administrador (nome, login e senha com
+confirmação). A conta fica gravada no banco, e nas próximas vezes basta fazer login.
+
+**Segurança do login:**
+- Ao digitar a senha, cada tecla aparece como `*` (e o Backspace funciona); a senha em si
+  nunca é exibida e só o hash é gravado (RNF02). Em terminais que não permitem isso
+  (alguns consoles de IDE), o sistema usa a digitação sem eco do Python.
+- Após **3 erros seguidos no mesmo login**, ele fica **bloqueado por 30 segundos**.
+  O bloqueio é gravado no banco, então fechar e abrir o programa não o contorna.
+  A senha correta também é recusada durante o bloqueio.
+- Em **Minha conta** (opção 6) cada funcionário troca a própria senha, informando a atual.
+  O administrador pode redefinir a senha de outro funcionário em *Gestão de Funcionários*,
+  o que também desbloqueia o login dele.
+- A opção **Trocar de usuário** (7) encerra a sessão e volta para o login sem fechar o programa.
 
 ## Como rodar os testes
 
@@ -117,6 +137,20 @@ python3 -m unittest discover -s tests -v
 
 ### Observações de implementação
 
+- **Níveis de acesso (RF33/RNF03):** o **administrador** faz tudo e é o único que
+  exclui registros (usuários, autores, categorias e livros) e gerencia funcionários
+  (menu 5 do sistema). O **bibliotecário** cadastra, consulta e atualiza registros,
+  pesquisa, empresta, devolve, renova, quita pendências e vê relatórios. O nível é
+  conferido no banco a cada ação, então rebaixar ou excluir um funcionário vale
+  na hora. O sistema nunca fica sem administrador.
+- **Pendências (RN02):** devolver com atraso gera multa e marca o usuário com
+  pendência, o que bloqueia novos empréstimos. A pendência é removida em
+  *Gestão de Usuários → Quitar pendência*, desde que o usuário não tenha livros em atraso.
+- **Transações:** empréstimo, devolução e renovação gravam em várias tabelas dentro
+  de uma única transação SQLite (tudo ou nada). Elas também travam o banco para
+  escrita desde o início, então dois terminais não emprestam o mesmo exemplar (RN06).
+- **Exemplares (RF13):** o menu de livros permite adicionar e remover exemplares
+  (só os disponíveis podem ser removidos).
 - **RN05** (prazo de 14 dias) e **RN08** (multa por atraso) estão
   centralizados em `utils/constantes.py`, facilitando ajustes de política.
 - **RN07** (bloqueio de renovação por reserva de terceiros) é suportado por
@@ -124,9 +158,7 @@ python3 -m unittest discover -s tests -v
   projeto não implementa uma tela de reservas dedicada, já que ela não
   consta nos requisitos funcionais, mas a regra de negócio já está pronta
   para ser conectada a um futuro módulo de reservas.
-- **RNF01** (consultas em até 2 segundos) é atendida naturalmente pelo
-  volume de dados esperado em um trabalho acadêmico com armazenamento em
-  CSV; para grandes volumes de dados, recomenda-se migrar a persistência
-  para um banco de dados relacional.
+- **RNF01** (consultas em até 2 segundos) é atendida com consultas
+  SQL indexadas (`idx_livros_titulo`, etc.) sobre o SQLite.
 - **RNF02** (senhas seguras): as senhas de funcionários nunca são
   armazenadas em texto puro — apenas o hash SHA-256 é persistido.
